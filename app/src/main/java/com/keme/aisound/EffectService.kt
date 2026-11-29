@@ -11,34 +11,48 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.Equalizer
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class EffectService : Service() {
     companion object {
         val CUTS = floatArrayOf(60f, 250f, 500f, 2000f, 6000f, 16000f)
+        val CENTERS = floatArrayOf(40f, 130f, 350f, 1000f, 3500f, 10000f)
         val STUDIO = floatArrayOf(3f, 2f, -1f, 0f, 1.5f, 2f)
         @Volatile var status = "Apagado"
+        @Volatile var events: List<String> = emptyList()
     }
 
     private val fx = HashMap<Int, DynamicsProcessing>()
     private val owners = HashMap<Int, String>()
     private var global: DynamicsProcessing? = null
+    private var legacy: Equalizer? = null
+    private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private fun log(s: String) {
+        events = (listOf(clock.format(Date()) + "  " + s) + events).take(8)
+    }
 
     private val rx = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             val s = i.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -99)
-            if (s == -99) return
             val pkg = i.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME) ?: "?"
-            if (i.action == AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION) open(s, pkg)
-            else if (i.action == AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION) close(s)
+            val abre = i.action == AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION
+            log((if (abre) "abre " else "cierra ") + pkg + " (sesion " + s + ")")
+            if (s == -99) return
+            if (abre) open(s, pkg) else close(s)
         }
     }
 
     private fun tune(dp: DynamicsProcessing) {
         val p = getSharedPreferences("ai", MODE_PRIVATE)
+        dp.setInputGainAllChannelsTo(p.getFloat("ingain", 0f))
         for (i in 0..5) {
             dp.setPreEqBandAllChannelsTo(i,
                 DynamicsProcessing.EqBand(true, CUTS[i], p.getFloat("g$i", STUDIO[i])))
@@ -51,6 +65,26 @@ class EffectService : Service() {
         }
         dp.setLimiterAllChannelsTo(
             DynamicsProcessing.Limiter(true, true, 0, 5f, 60f, 10f, -2f, 0f))
+    }
+
+    private fun tuneLegacy() {
+        val e = legacy ?: return
+        try {
+            val p = getSharedPreferences("ai", MODE_PRIVATE)
+            val r = e.bandLevelRange
+            for (b in 0 until e.numberOfBands.toInt()) {
+                val f = e.getCenterFreq(b.toShort()) / 1000f
+                var best = 0
+                var d = Float.MAX_VALUE
+                for (k in 0..5) {
+                    val dd = Math.abs(Math.log((f / CENTERS[k]).toDouble())).toFloat()
+                    if (dd < d) { d = dd; best = k }
+                }
+                val mb = (p.getFloat("g$best", STUDIO[best]) * 100).toInt()
+                    .coerceIn(r[0].toInt(), r[1].toInt())
+                e.setBandLevel(b.toShort(), mb.toShort())
+            }
+        } catch (t: Throwable) { }
     }
 
     private fun make(session: Int): DynamicsProcessing? = try {
@@ -67,7 +101,8 @@ class EffectService : Service() {
 
     private fun open(s: Int, pkg: String) {
         fx.remove(s)?.release()
-        make(s)?.let { fx[s] = it; owners[s] = pkg }
+        val dp = make(s)
+        if (dp != null) { fx[s] = dp; owners[s] = pkg } else log("fallo efecto en " + pkg)
         refresh()
     }
 
@@ -80,7 +115,7 @@ class EffectService : Service() {
     private fun refresh() {
         status = "Activo\nReproductores conectados: ${fx.size}" +
             owners.values.joinToString("") { "\n- $it" } +
-            (if (global != null) "\nGlobal: si" else "\nGlobal: no")
+            "\nGlobal: " + (if (global != null) "si" else if (legacy != null) "legacy (a prueba)" else "no")
     }
 
     override fun onCreate() {
@@ -93,6 +128,14 @@ class EffectService : Service() {
         }
         ContextCompat.registerReceiver(this, rx, f, ContextCompat.RECEIVER_EXPORTED)
         global = make(0)
+        if (global == null) {
+            try {
+                legacy = Equalizer(0, 0).also { it.setEnabled(true) }
+                tuneLegacy()
+            } catch (t: Throwable) {
+                legacy = null
+            }
+        }
         refresh()
     }
 
@@ -106,6 +149,7 @@ class EffectService : Service() {
         (fx.values + listOfNotNull(global)).forEach {
             try { tune(it) } catch (e: Throwable) { }
         }
+        tuneLegacy()
         refresh()
         return START_STICKY
     }
@@ -115,6 +159,7 @@ class EffectService : Service() {
         fx.values.forEach { it.release() }
         fx.clear()
         global?.release()
+        legacy?.release()
         status = "Apagado"
         super.onDestroy()
     }
